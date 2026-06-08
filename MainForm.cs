@@ -22,7 +22,6 @@ public sealed class MainForm : Form
     private readonly List<AudioTrack> _tracks = [];
     private readonly List<AudioTrack> _filteredTracks = [];
     private readonly List<AudioTrack> _queue = [];
-    private readonly HashSet<int> _playedShuffleIndexes = [];
     private readonly Random _random = new();
     private readonly System.Windows.Forms.Timer _playbackTimer = new();
     private readonly ToolTip _toolTip = new();
@@ -62,6 +61,7 @@ public sealed class MainForm : Form
     private bool _isUserSeeking;
     private bool _resumeAfterSeek;
     private bool _isHandlingTrackEnd;
+    private DateTime _lastPlaybackStartUtc = DateTime.MinValue;
 
     public MainForm()
     {
@@ -919,6 +919,14 @@ public sealed class MainForm : Form
         return _libraryListView.SelectedIndices.Count == 0 ? -1 : _libraryListView.SelectedIndices[0];
     }
 
+    private AudioTrack? GetSelectedLibraryTrack()
+    {
+        var selectedIndex = GetSelectedLibraryIndex();
+        return selectedIndex >= 0 && selectedIndex < _filteredTracks.Count
+            ? _filteredTracks[selectedIndex]
+            : null;
+    }
+
     private void PlaySelectedLibraryTrack()
     {
         var selectedIndex = GetSelectedLibraryIndex();
@@ -935,16 +943,30 @@ public sealed class MainForm : Form
 
     private void PreviewQueueFromSelectedLibraryTrack()
     {
-        if (_player.IsOpen)
+        var selectedIndex = GetSelectedLibraryIndex();
+
+        if (selectedIndex < 0)
         {
             return;
         }
 
-        var selectedIndex = GetSelectedLibraryIndex();
+        var wasOpen = _player.IsOpen;
+        var wasPlaying = IsPlayerPlaying();
 
-        if (selectedIndex >= 0)
+        BuildQueueFromLibraryIndex(selectedIndex, resetPlayer: wasOpen);
+
+        if (!wasOpen)
         {
-            BuildQueueFromLibraryIndex(selectedIndex, resetPlayer: false);
+            return;
+        }
+
+        PlayQueueIndex(0);
+
+        if (!wasPlaying)
+        {
+            _player.Pause();
+            _shouldAutoAdvance = false;
+            _playPauseButton.Text = "▶";
         }
     }
 
@@ -960,17 +982,44 @@ public sealed class MainForm : Form
             StopPlayback(closePlayer: true);
         }
 
-        _queue.Clear();
+        BuildQueueAroundTrack(_filteredTracks[libraryIndex], _filteredTracks, useShuffle: _shuffleEnabled);
+        SetStatus($"Очередь построена от выбранного трека: {_queue.Count}");
+    }
 
-        for (var index = libraryIndex; index < _filteredTracks.Count; index++)
+    private void BuildQueueAroundTrack(AudioTrack anchorTrack, IReadOnlyList<AudioTrack> sourceTracks, bool useShuffle)
+    {
+        var anchorIndex = sourceTracks is List<AudioTrack> sourceList
+            ? sourceList.IndexOf(anchorTrack)
+            : sourceTracks.ToList().IndexOf(anchorTrack);
+        var remainingTracks = new List<AudioTrack>();
+
+        if (anchorIndex >= 0)
         {
-            _queue.Add(_filteredTracks[index]);
+            for (var index = anchorIndex + 1; index < sourceTracks.Count; index++)
+            {
+                remainingTracks.Add(sourceTracks[index]);
+            }
+
+            for (var index = 0; index < anchorIndex; index++)
+            {
+                remainingTracks.Add(sourceTracks[index]);
+            }
+        }
+        else
+        {
+            remainingTracks.AddRange(sourceTracks.Where(track => track != anchorTrack));
         }
 
-        _currentQueueIndex = _queue.Count > 0 ? 0 : -1;
-        ResetShuffleHistory();
+        if (useShuffle)
+        {
+            ShuffleTracks(remainingTracks);
+        }
+
+        _queue.Clear();
+        _queue.Add(anchorTrack);
+        _queue.AddRange(remainingTracks);
+        _currentQueueIndex = 0;
         RefreshQueueList();
-        SetStatus($"Очередь построена от выбранного трека: {_queue.Count}");
     }
 
     private void PlaySelectedQueueTrack()
@@ -985,31 +1034,74 @@ public sealed class MainForm : Form
 
     private void ShuffleQueue()
     {
-        if (_queue.Count == 0)
-        {
-            var selectedIndex = GetSelectedLibraryIndex();
-            BuildQueueFromLibraryIndex(selectedIndex >= 0 ? selectedIndex : 0, resetPlayer: false);
-        }
+        var anchorTrack = GetQueueAnchorTrack();
 
-        if (_queue.Count < 2)
+        if (anchorTrack is null)
         {
             return;
         }
 
-        var currentTrack = _currentQueueIndex >= 0 && _currentQueueIndex < _queue.Count
-            ? _queue[_currentQueueIndex]
-            : null;
+        BuildQueueAroundTrack(anchorTrack, GetQueueSourceTracks(), useShuffle: true);
+        SetStatus("Очередь перемешана.");
+    }
 
-        for (var i = _queue.Count - 1; i > 0; i--)
+    private AudioTrack? GetQueueAnchorTrack()
+    {
+        if (_player.IsOpen && _currentQueueIndex >= 0 && _currentQueueIndex < _queue.Count)
         {
-            var j = _random.Next(i + 1);
-            (_queue[i], _queue[j]) = (_queue[j], _queue[i]);
+            return _queue[_currentQueueIndex];
         }
 
-        _currentQueueIndex = currentTrack is null ? 0 : _queue.IndexOf(currentTrack);
-        ResetShuffleHistory();
-        RefreshQueueList();
-        SetStatus("Очередь перемешана.");
+        var selectedTrack = GetSelectedLibraryTrack();
+
+        if (selectedTrack is not null)
+        {
+            return selectedTrack;
+        }
+
+        if (_currentQueueIndex >= 0 && _currentQueueIndex < _queue.Count)
+        {
+            return _queue[_currentQueueIndex];
+        }
+
+        return _queue.Count > 0
+            ? _queue[0]
+            : _filteredTracks.FirstOrDefault();
+    }
+
+    private IReadOnlyList<AudioTrack> GetQueueSourceTracks()
+    {
+        return _filteredTracks.Count > 0 ? _filteredTracks : _queue;
+    }
+
+    private void ShuffleTracks(IList<AudioTrack> tracks)
+    {
+        if (tracks.Count < 2)
+        {
+            return;
+        }
+
+        var originalOrder = tracks.ToArray();
+
+        for (var i = tracks.Count - 1; i > 0; i--)
+        {
+            var j = _random.Next(i + 1);
+            (tracks[i], tracks[j]) = (tracks[j], tracks[i]);
+        }
+
+        if (!tracks.SequenceEqual(originalOrder))
+        {
+            return;
+        }
+
+        var firstTrack = tracks[0];
+
+        for (var i = 0; i < tracks.Count - 1; i++)
+        {
+            tracks[i] = tracks[i + 1];
+        }
+
+        tracks[^1] = firstTrack;
     }
 
     private void RemoveSelectedQueueTracks()
@@ -1048,7 +1140,6 @@ public sealed class MainForm : Form
             _currentQueueIndex = -1;
         }
 
-        ResetShuffleHistory();
         RefreshQueueList();
         SetStatus($"Удалено из очереди: {selectedIndexes.Length}");
     }
@@ -1058,7 +1149,6 @@ public sealed class MainForm : Form
         StopPlayback(closePlayer: true);
         _queue.Clear();
         _currentQueueIndex = -1;
-        ResetShuffleHistory();
         RefreshQueueList();
         SetStatus("Очередь очищена.");
     }
@@ -1079,10 +1169,7 @@ public sealed class MainForm : Form
                 return;
             }
 
-            var index = _queueListView.SelectedIndices.Count > 0
-                ? _queueListView.SelectedIndices[0]
-                : Math.Max(_currentQueueIndex, 0);
-            PlayQueueIndex(index);
+            PlayQueueIndex(Math.Max(_currentQueueIndex, 0));
             return;
         }
 
@@ -1154,11 +1241,6 @@ public sealed class MainForm : Form
             return -1;
         }
 
-        if (_shuffleEnabled)
-        {
-            return GetRandomNextQueueIndex();
-        }
-
         var candidate = _currentQueueIndex < 0 ? 0 : _currentQueueIndex + 1;
 
         if (candidate < _queue.Count)
@@ -1167,34 +1249,6 @@ public sealed class MainForm : Form
         }
 
         return _repeatMode == RepeatMode.All ? 0 : -1;
-    }
-
-    private int GetRandomNextQueueIndex()
-    {
-        if (_queue.Count == 1)
-        {
-            return _repeatMode == RepeatMode.All ? 0 : -1;
-        }
-
-        var candidates = Enumerable.Range(0, _queue.Count)
-            .Where(index => index != _currentQueueIndex && !_playedShuffleIndexes.Contains(index))
-            .ToList();
-
-        if (candidates.Count == 0 && _repeatMode == RepeatMode.All)
-        {
-            _playedShuffleIndexes.Clear();
-
-            if (_currentQueueIndex >= 0)
-            {
-                _playedShuffleIndexes.Add(_currentQueueIndex);
-            }
-
-            candidates = Enumerable.Range(0, _queue.Count)
-                .Where(index => index != _currentQueueIndex)
-                .ToList();
-        }
-
-        return candidates.Count == 0 ? -1 : candidates[_random.Next(candidates.Count)];
     }
 
     private void PlayQueueIndex(int index)
@@ -1213,16 +1267,12 @@ public sealed class MainForm : Form
 
             _currentQueueIndex = index;
             _shouldAutoAdvance = true;
+            _lastPlaybackStartUtc = DateTime.UtcNow;
             _playPauseButton.Text = "❚❚";
             _currentTrackLabel.Text = track.Title;
             _currentFolderLabel.Text = track.Folder;
             _elapsedLabel.Text = "00:00";
             _durationLabel.Text = FormatTime(_player.GetDuration());
-
-            if (_shuffleEnabled)
-            {
-                _playedShuffleIndexes.Add(index);
-            }
 
             RefreshQueueList();
             _playbackTimer.Start();
@@ -1320,7 +1370,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (_shouldAutoAdvance && state == PlaybackState.Stopped)
+        if (_shouldAutoAdvance && state == PlaybackState.Stopped && CanAutoAdvance(position, duration))
         {
             HandleTrackEnded();
             return;
@@ -1330,6 +1380,28 @@ public sealed class MainForm : Form
         _durationLabel.Text = FormatTime(duration);
         _elapsedLabel.Text = FormatTime(position);
         UpdateSeekBar(position, duration);
+    }
+
+    private bool IsPlayerPlaying()
+    {
+        try
+        {
+            return _player.IsOpen && _player.GetState() == PlaybackState.Playing;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool CanAutoAdvance(TimeSpan position, TimeSpan duration)
+    {
+        if (DateTime.UtcNow - _lastPlaybackStartUtc < TimeSpan.FromSeconds(2))
+        {
+            return false;
+        }
+
+        return duration > TimeSpan.Zero && position >= duration - TimeSpan.FromSeconds(1);
     }
 
     private void HandleTrackEnded()
@@ -1375,7 +1447,17 @@ public sealed class MainForm : Form
     private void ToggleShufflePlayback()
     {
         _shuffleEnabled = !_shuffleEnabled;
-        ResetShuffleHistory();
+
+        var anchorTrack = GetQueueAnchorTrack();
+
+        if (anchorTrack is not null)
+        {
+            BuildQueueAroundTrack(anchorTrack, GetQueueSourceTracks(), useShuffle: _shuffleEnabled);
+            SetStatus(_shuffleEnabled
+                ? "Случайная очередь построена."
+                : "Очередь восстановлена по порядку.");
+        }
+
         UpdateShuffleButton();
     }
 
@@ -1404,16 +1486,6 @@ public sealed class MainForm : Form
         }
 
         _queueListView.Invalidate();
-    }
-
-    private void ResetShuffleHistory()
-    {
-        _playedShuffleIndexes.Clear();
-
-        if (_shuffleEnabled && _currentQueueIndex >= 0)
-        {
-            _playedShuffleIndexes.Add(_currentQueueIndex);
-        }
     }
 
     private void UpdateShuffleButton()

@@ -1,5 +1,5 @@
+using Microsoft.CSharp.RuntimeBinder;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace Mp3Player;
 
@@ -13,7 +13,7 @@ public enum PlaybackState
 
 public sealed class MciAudioPlayer : IDisposable
 {
-    private const string Alias = "mp3player_track";
+    private object? _playerObject;
     private bool _disposed;
     private bool _isOpen;
     private int _volume = 80;
@@ -28,13 +28,15 @@ public sealed class MciAudioPlayer : IDisposable
         set => SetVolume(value);
     }
 
+    private dynamic Player => _playerObject ??= CreatePlayer();
+
     public void Open(string filePath)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         if (!AudioLibraryScanner.IsSupportedAudioPath(filePath))
         {
-            throw new NotSupportedException($"Поддерживаются только музыкальные форматы: {AudioLibraryScanner.SupportedExtensionsText}.");
+            throw new NotSupportedException($"Поддерживаются только форматы: {AudioLibraryScanner.SupportedExtensionsText}.");
         }
 
         if (!File.Exists(filePath))
@@ -46,47 +48,44 @@ public sealed class MciAudioPlayer : IDisposable
 
         try
         {
-            OpenDevice(filePath);
+            Player.URL = filePath;
+            SetVolume(_volume);
             _isOpen = true;
             CurrentFilePath = filePath;
-            TrySend($"set {Alias} time format milliseconds");
-            SetVolume(_volume);
+            ThrowIfPlayerError();
         }
-        catch
+        catch (Exception exception) when (exception is not NotSupportedException and not FileNotFoundException)
         {
-            TrySend($"close {Alias}");
             _isOpen = false;
             CurrentFilePath = null;
-            throw;
+            throw new InvalidOperationException("Не удалось открыть медиафайл через Windows Media Player.", exception);
         }
     }
 
     public void Play()
     {
         EnsureOpen();
-        Send($"play {Alias}");
+        Player.controls.play();
+        ThrowIfPlayerError();
     }
 
     public void PlayFrom(TimeSpan position)
     {
         EnsureOpen();
-        Send($"play {Alias} from {ToMilliseconds(position)}");
+        Player.controls.currentPosition = ToSeconds(position);
+        Player.controls.play();
+        ThrowIfPlayerError();
     }
 
     public void Pause()
     {
         EnsureOpen();
-        Send($"pause {Alias}");
+        Player.controls.pause();
     }
 
     public void Resume()
     {
-        EnsureOpen();
-
-        if (!TrySend($"resume {Alias}"))
-        {
-            Play();
-        }
+        Play();
     }
 
     public void Stop()
@@ -96,30 +95,53 @@ public sealed class MciAudioPlayer : IDisposable
             return;
         }
 
-        TrySend($"stop {Alias}");
-        TrySend($"seek {Alias} to start");
+        Player.controls.stop();
+        TrySetPosition(TimeSpan.Zero);
     }
 
     public void Seek(TimeSpan position, bool playAfterSeek)
     {
         EnsureOpen();
-        var milliseconds = ToMilliseconds(position);
-        Send($"seek {Alias} to {milliseconds}");
+        Player.controls.currentPosition = ToSeconds(position);
 
         if (playAfterSeek)
         {
-            Send($"play {Alias} from {milliseconds}");
+            Player.controls.play();
         }
     }
 
     public TimeSpan GetPosition()
     {
-        return GetTimeStatus("position");
+        if (!_isOpen)
+        {
+            return TimeSpan.Zero;
+        }
+
+        return TimeSpan.FromSeconds(Math.Max(0, Convert.ToDouble(Player.controls.currentPosition)));
     }
 
     public TimeSpan GetDuration()
     {
-        return GetTimeStatus("length");
+        if (!_isOpen)
+        {
+            return TimeSpan.Zero;
+        }
+
+        try
+        {
+            var media = Player.currentMedia;
+            return media is null
+                ? TimeSpan.Zero
+                : TimeSpan.FromSeconds(Math.Max(0, Convert.ToDouble(media.duration)));
+        }
+        catch (RuntimeBinderException)
+        {
+            return TimeSpan.Zero;
+        }
+        catch (COMException)
+        {
+            return TimeSpan.Zero;
+        }
     }
 
     public PlaybackState GetState()
@@ -129,25 +151,35 @@ public sealed class MciAudioPlayer : IDisposable
             return PlaybackState.Closed;
         }
 
-        var mode = Send($"status {Alias} mode").Trim().ToLowerInvariant();
+        var state = Convert.ToInt32(Player.playState);
 
-        return mode switch
+        return state switch
         {
-            "playing" => PlaybackState.Playing,
-            "paused" => PlaybackState.Paused,
+            2 => PlaybackState.Paused,
+            3 or 4 or 5 or 6 or 7 or 9 or 10 or 11 => PlaybackState.Playing,
             _ => PlaybackState.Stopped
         };
     }
 
     public void Close()
     {
-        if (!_isOpen)
+        if (!_isOpen && _playerObject is null)
         {
             return;
         }
 
-        TrySend($"stop {Alias}");
-        TrySend($"close {Alias}");
+        try
+        {
+            Player.controls.stop();
+            Player.URL = string.Empty;
+        }
+        catch (COMException)
+        {
+        }
+        catch (RuntimeBinderException)
+        {
+        }
+
         _isOpen = false;
         CurrentFilePath = null;
     }
@@ -160,6 +192,13 @@ public sealed class MciAudioPlayer : IDisposable
         }
 
         Close();
+
+        if (_playerObject is not null && Marshal.IsComObject(_playerObject))
+        {
+            Marshal.FinalReleaseComObject(_playerObject);
+        }
+
+        _playerObject = null;
         _disposed = true;
     }
 
@@ -167,67 +206,24 @@ public sealed class MciAudioPlayer : IDisposable
     {
         _volume = Math.Clamp(value, 0, 100);
 
-        if (_isOpen)
+        if (_playerObject is not null)
         {
-            TrySend($"setaudio {Alias} volume to {_volume * 10}");
+            Player.settings.volume = _volume;
         }
     }
 
-    private static void OpenDevice(string filePath)
+    private void TrySetPosition(TimeSpan position)
     {
-        Exception? lastException = null;
-
-        foreach (var command in BuildOpenCommands(filePath))
+        try
         {
-            try
-            {
-                Send(command);
-                return;
-            }
-            catch (InvalidOperationException exception)
-            {
-                lastException = exception;
-                TrySend($"close {Alias}");
-            }
+            Player.controls.currentPosition = ToSeconds(position);
         }
-
-        throw new InvalidOperationException("Не удалось открыть аудиофайл через Windows MCI.", lastException);
-    }
-
-    private static IEnumerable<string> BuildOpenCommands(string filePath)
-    {
-        var quotedPath = Quote(filePath);
-        var extension = Path.GetExtension(filePath);
-
-        if (string.Equals(extension, ".mp3", StringComparison.OrdinalIgnoreCase))
+        catch (COMException)
         {
-            yield return $"open {quotedPath} type mpegvideo alias {Alias}";
         }
-
-        yield return $"open {quotedPath} alias {Alias}";
-    }
-
-    private TimeSpan GetTimeStatus(string statusItem)
-    {
-        if (!_isOpen)
+        catch (RuntimeBinderException)
         {
-            return TimeSpan.Zero;
         }
-
-        var value = Send($"status {Alias} {statusItem}");
-        return long.TryParse(value, out var milliseconds)
-            ? TimeSpan.FromMilliseconds(Math.Max(0, milliseconds))
-            : TimeSpan.Zero;
-    }
-
-    private static int ToMilliseconds(TimeSpan position)
-    {
-        return (int)Math.Clamp(position.TotalMilliseconds, 0, int.MaxValue);
-    }
-
-    private static string Quote(string value)
-    {
-        return $"\"{value}\"";
     }
 
     private void EnsureOpen()
@@ -240,50 +236,64 @@ public sealed class MciAudioPlayer : IDisposable
         }
     }
 
-    private static bool TrySend(string command)
+    private void ThrowIfPlayerError()
     {
         try
         {
-            Send(command);
-            return true;
+            var error = Player.error;
+            var errorCount = Convert.ToInt32(error.errorCount);
+
+            if (errorCount == 0)
+            {
+                return;
+            }
+
+            var errorItem = error.get_Item(0);
+            var description = Convert.ToString(errorItem.errorDescription);
+
+            try
+            {
+                error.clearErrorQueue();
+            }
+            catch (RuntimeBinderException)
+            {
+            }
+            catch (COMException)
+            {
+            }
+
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(description)
+                ? "Windows Media Player не смог открыть этот файл."
+                : description);
         }
-        catch (InvalidOperationException)
+        catch (RuntimeBinderException)
         {
-            return false;
         }
-    }
-
-    private static string Send(string command)
-    {
-        var buffer = new StringBuilder(256);
-        var error = mciSendString(command, buffer, buffer.Capacity, IntPtr.Zero);
-
-        if (error == 0)
+        catch (COMException)
         {
-            return buffer.ToString().Trim();
+        }
+    }
+
+    private static object CreatePlayer()
+    {
+        var playerType = Type.GetTypeFromProgID("WMPlayer.OCX");
+
+        if (playerType is null)
+        {
+            throw new InvalidOperationException("В системе не найден Windows Media Player.");
         }
 
-        throw new InvalidOperationException(GetErrorMessage(error));
+        var player = Activator.CreateInstance(playerType)
+            ?? throw new InvalidOperationException("Не удалось создать Windows Media Player.");
+
+        dynamic dynamicPlayer = player;
+        dynamicPlayer.settings.autoStart = false;
+        dynamicPlayer.settings.volume = 80;
+        return player;
     }
 
-    private static string GetErrorMessage(int error)
+    private static double ToSeconds(TimeSpan position)
     {
-        var buffer = new StringBuilder(256);
-        return mciGetErrorString(error, buffer, buffer.Capacity)
-            ? buffer.ToString()
-            : $"MCI error {error}";
+        return Math.Max(0, position.TotalSeconds);
     }
-
-    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
-    private static extern int mciSendString(
-        string command,
-        StringBuilder returnValue,
-        int returnLength,
-        IntPtr callback);
-
-    [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
-    private static extern bool mciGetErrorString(
-        int error,
-        StringBuilder errorText,
-        int errorTextLength);
 }
