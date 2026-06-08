@@ -13,7 +13,6 @@ public sealed class MainForm : Form
     private static readonly Color TextSecondary = Color.FromArgb(158, 169, 188);
     private static readonly Color Accent = Color.FromArgb(30, 215, 96);
     private static readonly Color AccentDark = Color.FromArgb(22, 148, 72);
-    private static readonly Color Warning = Color.FromArgb(245, 158, 11);
     private static readonly Color Danger = Color.FromArgb(239, 68, 68);
     private static readonly Color Selection = Color.FromArgb(45, 80, 64);
 
@@ -29,7 +28,6 @@ public sealed class MainForm : Form
     private Button _scanButton = null!;
     private Button _cancelScanButton = null!;
     private Button _playFromSelectedButton = null!;
-    private Button _shuffleQueueButton = null!;
     private Button _clearQueueButton = null!;
     private Button _removeQueueButton = null!;
     private Button _previousButton = null!;
@@ -62,6 +60,8 @@ public sealed class MainForm : Form
     private bool _resumeAfterSeek;
     private bool _isHandlingTrackEnd;
     private DateTime _lastPlaybackStartUtc = DateTime.MinValue;
+    private TimeSpan _lastKnownPlaybackPosition = TimeSpan.Zero;
+    private TimeSpan _lastKnownPlaybackDuration = TimeSpan.Zero;
 
     public MainForm()
     {
@@ -243,7 +243,7 @@ public sealed class MainForm : Form
     {
         var panel = CreateSectionPanel();
         panel.RowCount = 3;
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -278,7 +278,7 @@ public sealed class MainForm : Form
     {
         var panel = CreateSectionPanel();
         panel.RowCount = 3;
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -440,10 +440,8 @@ public sealed class MainForm : Form
         };
         _shuffleToggleButton = CreateButton("Случайно", 146, SurfaceRaised);
         _repeatButton = CreateButton("Повтор: выкл", 164, SurfaceRaised);
-        _shuffleQueueButton = CreateButton("Перемешать", 132, Warning);
         modePanel.Controls.Add(_shuffleToggleButton);
         modePanel.Controls.Add(_repeatButton);
-        modePanel.Controls.Add(_shuffleQueueButton);
 
         var volumePanel = new TableLayoutPanel
         {
@@ -503,7 +501,6 @@ public sealed class MainForm : Form
         _toolTip.SetToolTip(_nextButton, "Следующий трек");
         _toolTip.SetToolTip(_shuffleToggleButton, "Случайный порядок воспроизведения");
         _toolTip.SetToolTip(_repeatButton, "Режим повтора");
-        _toolTip.SetToolTip(_shuffleQueueButton, "Перемешать текущую очередь");
 
         return panel;
     }
@@ -528,7 +525,7 @@ public sealed class MainForm : Form
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Surface,
-            Padding = new Padding(14, 10, 14, 6)
+            Padding = new Padding(14, 6, 14, 8)
         };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
@@ -731,7 +728,6 @@ public sealed class MainForm : Form
         _queueListView.DoubleClick += (_, _) => PlaySelectedQueueTrack();
 
         _playFromSelectedButton.Click += (_, _) => PlaySelectedLibraryTrack();
-        _shuffleQueueButton.Click += (_, _) => ShuffleQueue();
         _removeQueueButton.Click += (_, _) => RemoveSelectedQueueTracks();
         _clearQueueButton.Click += (_, _) => ClearQueue();
 
@@ -931,9 +927,14 @@ public sealed class MainForm : Form
     {
         var selectedIndex = GetSelectedLibraryIndex();
 
+        if (selectedIndex < 0 && _filteredTracks.Count > 0)
+        {
+            selectedIndex = 0;
+        }
+
         if (selectedIndex < 0)
         {
-            SetStatus("Выберите трек в библиотеке.");
+            SetStatus("В списке нет треков для воспроизведения.");
             return;
         }
 
@@ -1030,19 +1031,6 @@ public sealed class MainForm : Form
         }
 
         PlayQueueIndex(_queueListView.SelectedIndices[0]);
-    }
-
-    private void ShuffleQueue()
-    {
-        var anchorTrack = GetQueueAnchorTrack();
-
-        if (anchorTrack is null)
-        {
-            return;
-        }
-
-        BuildQueueAroundTrack(anchorTrack, GetQueueSourceTracks(), useShuffle: true);
-        SetStatus("Очередь перемешана.");
     }
 
     private AudioTrack? GetQueueAnchorTrack()
@@ -1219,7 +1207,7 @@ public sealed class MainForm : Form
 
         if (autoAdvance && _repeatMode == RepeatMode.One && _currentQueueIndex >= 0)
         {
-            PlayQueueIndex(_currentQueueIndex);
+            RepeatCurrentTrack();
             return;
         }
 
@@ -1268,6 +1256,8 @@ public sealed class MainForm : Form
             _currentQueueIndex = index;
             _shouldAutoAdvance = true;
             _lastPlaybackStartUtc = DateTime.UtcNow;
+            _lastKnownPlaybackPosition = TimeSpan.Zero;
+            _lastKnownPlaybackDuration = TimeSpan.Zero;
             _playPauseButton.Text = "❚❚";
             _currentTrackLabel.Text = track.Title;
             _currentFolderLabel.Text = track.Folder;
@@ -1285,6 +1275,29 @@ public sealed class MainForm : Form
         }
     }
 
+    private void RepeatCurrentTrack()
+    {
+        if (!_player.IsOpen || _currentQueueIndex < 0 || _currentQueueIndex >= _queue.Count)
+        {
+            return;
+        }
+
+        try
+        {
+            _player.Seek(TimeSpan.Zero, playAfterSeek: true);
+            _shouldAutoAdvance = true;
+            _lastPlaybackStartUtc = DateTime.UtcNow;
+            _lastKnownPlaybackPosition = TimeSpan.Zero;
+            _playPauseButton.Text = "❚❚";
+            _elapsedLabel.Text = "00:00";
+            UpdatePlaybackState();
+        }
+        catch (Exception exception)
+        {
+            ShowPlaybackError(exception);
+        }
+    }
+
     private void StopPlayback(bool closePlayer = false)
     {
         _shouldAutoAdvance = false;
@@ -1293,6 +1306,8 @@ public sealed class MainForm : Form
         _playPauseButton.Text = "▶";
         _elapsedLabel.Text = "00:00";
         _seekBar.Value = 0;
+        _lastKnownPlaybackPosition = TimeSpan.Zero;
+        _lastKnownPlaybackDuration = TimeSpan.Zero;
 
         if (closePlayer)
         {
@@ -1308,6 +1323,8 @@ public sealed class MainForm : Form
         _shouldAutoAdvance = false;
         _player.Stop();
         _playPauseButton.Text = "▶";
+        _lastKnownPlaybackPosition = TimeSpan.Zero;
+        _lastKnownPlaybackDuration = TimeSpan.Zero;
         SetStatus("Очередь закончилась.");
     }
 
@@ -1370,11 +1387,13 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (_shouldAutoAdvance && state == PlaybackState.Stopped && CanAutoAdvance(position, duration))
+        if (_shouldAutoAdvance && ShouldAutoAdvance(state, position, duration))
         {
             HandleTrackEnded();
             return;
         }
+
+        RememberPlaybackProgress(state, position, duration);
 
         _playPauseButton.Text = state == PlaybackState.Playing ? "❚❚" : "▶";
         _durationLabel.Text = FormatTime(duration);
@@ -1394,13 +1413,37 @@ public sealed class MainForm : Form
         }
     }
 
-    private bool CanAutoAdvance(TimeSpan position, TimeSpan duration)
+    private bool ShouldAutoAdvance(PlaybackState state, TimeSpan position, TimeSpan duration)
     {
-        if (DateTime.UtcNow - _lastPlaybackStartUtc < TimeSpan.FromSeconds(2))
+        if (state == PlaybackState.Ended)
+        {
+            return true;
+        }
+
+        if (state != PlaybackState.Stopped || DateTime.UtcNow - _lastPlaybackStartUtc < TimeSpan.FromSeconds(2))
         {
             return false;
         }
 
+        return IsNearTrackEnd(position, duration)
+            || IsNearTrackEnd(_lastKnownPlaybackPosition, _lastKnownPlaybackDuration);
+    }
+
+    private void RememberPlaybackProgress(PlaybackState state, TimeSpan position, TimeSpan duration)
+    {
+        if (duration > TimeSpan.Zero)
+        {
+            _lastKnownPlaybackDuration = duration;
+        }
+
+        if (state is PlaybackState.Playing or PlaybackState.Paused || position > TimeSpan.Zero)
+        {
+            _lastKnownPlaybackPosition = position;
+        }
+    }
+
+    private static bool IsNearTrackEnd(TimeSpan position, TimeSpan duration)
+    {
         return duration > TimeSpan.Zero && position >= duration - TimeSpan.FromSeconds(1);
     }
 

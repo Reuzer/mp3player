@@ -8,7 +8,8 @@ public enum PlaybackState
     Closed,
     Playing,
     Paused,
-    Stopped
+    Stopped,
+    Ended
 }
 
 public sealed class MciAudioPlayer : IDisposable
@@ -156,6 +157,7 @@ public sealed class MciAudioPlayer : IDisposable
         return state switch
         {
             2 => PlaybackState.Paused,
+            8 => PlaybackState.Ended,
             3 or 4 or 5 or 6 or 7 or 9 or 10 or 11 => PlaybackState.Playing,
             _ => PlaybackState.Stopped
         };
